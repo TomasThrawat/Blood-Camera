@@ -1,0 +1,28 @@
+Package {
+    name: "blood-camera"
+    entry: "camera.main"
+    caps: []
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.android", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_android_open",
+            "blood_android_close",
+            "blood_android_event",
+            "blood_android_snapshot",
+            "blood_camera_open",
+            "blood_camera_capture",
+            "blood_camera_switch",
+            "blood_camera_close",
+            "blood_camera_preview",
+        ]
+        common: Link {
+            c_sources: ["android/host/native_activity.c", "android/host/vulkan_android.c", "android/host/vulkan_text_android.c", "android/host/text_android.c", "android/host/text_atlas_android.c", "android/host/bootstrap_android.c", "android/camera_bridge.c"]
+            include_dirs: [".", "android", "android/host"]
+            c_flags: ["-std=c23", "-DBLOOD_ANDROID_CAMERA_NDK=1"]
+            libs: ["android", "camera2ndk", "mediandk", "log", "m", "dl"]
+        }
+    }
+}
