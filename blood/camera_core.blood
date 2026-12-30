@@ -1,0 +1,12 @@
+namespace camera_core
+
+/// Capture policy shared by the Blood Camera application.
+/// Android-specific camera preview and MediaStore operations are provided by the Android adapter.
+pub enum CaptureMode {
+    Fast,
+    Quality,
+}
+
+pub fn default_capture_mode() -> CaptureMode {
+    CaptureMode.Fast
+}
