@@ -115,10 +115,12 @@ pub fn android_event(
                 let pixels: Vec<u8> = Vec.filled<u8>(640u64 * 480u64 * 4u64, 0u8)
                 let written = Camera.preview(pixels.view_of())
                 if written > 0u64 {
-                    let slot = ui.ExternalSlot { raw: 1u32 }
-                    if session.surface.inner.shell.upload_external(slot, pixels.view_of(), 640u64, 480u64, ui.PixelOrder.Rgba8) {
-                        session.model.preview = ui.ImageId.external(slot)
+                    let image = if session.model.preview.is_none() {
+                        session.surface.inner.shell.upload_image(pixels.view_of(), 640u64, 480u64)
+                    } else {
+                        session.surface.inner.shell.replace_image(session.model.preview, pixels.view_of(), 640u64, 480u64)
                     }
+                    if !image.is_none() { session.model.preview = image }
                 }
             }
             session.surface.frame(session.model, handle)
