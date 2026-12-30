@@ -4,9 +4,20 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish a GitHub Release after the signed APK build
+        required: true
+        type: boolean
+        default: true
+      release_tag:
+        description: Tag to create for this release
+        required: true
+        type: string
+        default: v2.0.1
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-arm64:
@@ -32,10 +43,46 @@ jobs:
           gradle-version: '8.9'
       - name: Build Blood native library
         run: bash ./scripts/build-android.sh
-      - name: Package APK
+      - name: Restore release signing key
+        shell: bash
+        env:
+          BLOOD_CAMERA_KEYSTORE_BASE64: ${{ secrets.BLOOD_CAMERA_KEYSTORE_BASE64 }}
+          BLOOD_CAMERA_STORE_PASSWORD: ${{ secrets.BLOOD_CAMERA_STORE_PASSWORD }}
+          BLOOD_CAMERA_KEY_ALIAS: ${{ secrets.BLOOD_CAMERA_KEY_ALIAS }}
+          BLOOD_CAMERA_KEY_PASSWORD: ${{ secrets.BLOOD_CAMERA_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${BLOOD_CAMERA_KEYSTORE_BASE64:?Missing repository secret BLOOD_CAMERA_KEYSTORE_BASE64}"
+          : "${BLOOD_CAMERA_STORE_PASSWORD:?Missing repository secret BLOOD_CAMERA_STORE_PASSWORD}"
+          : "${BLOOD_CAMERA_KEY_ALIAS:?Missing repository secret BLOOD_CAMERA_KEY_ALIAS}"
+          : "${BLOOD_CAMERA_KEY_PASSWORD:?Missing repository secret BLOOD_CAMERA_KEY_PASSWORD}"
+          KEYSTORE_PATH="$RUNNER_TEMP/blood-camera-release.p12"
+          printf '%s' "$BLOOD_CAMERA_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          test -s "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          echo "BLOOD_CAMERA_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+      - name: Package signed APK
         run: gradle --no-daemon :app:assembleRelease
+      - name: Verify APK signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -print -quit)"
+          test -n "$APK"
+          "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK"
       - uses: actions/upload-artifact@v4
         with:
           name: blood-camera-arm64-apk
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+      - name: Publish GitHub Release
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: Blood Camera ${{ inputs.release_tag }}
+          files: app/build/outputs/apk/release/*.apk
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
