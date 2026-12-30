@@ -1,3 +1,7 @@
+plugins {
+    id 'com.android.application'
+}
+
 def releaseSigningValues = [
     System.getenv('BLOOD_CAMERA_KEYSTORE_PATH'),
     System.getenv('BLOOD_CAMERA_STORE_PASSWORD'),
@@ -6,10 +10,6 @@ def releaseSigningValues = [
 ]
 def releaseSigningConfigured = releaseSigningValues.every { value ->
     value != null && !value.trim().isEmpty()
-}
-
-plugins {
-    id 'com.android.application'
 }
 
 android {
