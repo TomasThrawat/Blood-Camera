@@ -63,6 +63,26 @@ jobs:
           echo "BLOOD_CAMERA_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
       - name: Package signed APK
         run: gradle --no-daemon :app:assembleRelease
+      - name: Re-sign APK with apksigner
+        shell: bash
+        env:
+          BLOOD_CAMERA_STORE_PASSWORD: ${{ secrets.BLOOD_CAMERA_STORE_PASSWORD }}
+          BLOOD_CAMERA_KEY_ALIAS: ${{ secrets.BLOOD_CAMERA_KEY_ALIAS }}
+          BLOOD_CAMERA_KEY_PASSWORD: ${{ secrets.BLOOD_CAMERA_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          APK="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' -print -quit)"
+          test -n "$APK"
+          "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" sign \
+            --ks "$BLOOD_CAMERA_KEYSTORE_PATH" \
+            --ks-type PKCS12 \
+            --ks-key-alias "$BLOOD_CAMERA_KEY_ALIAS" \
+            --ks-pass env:BLOOD_CAMERA_STORE_PASSWORD \
+            --key-pass env:BLOOD_CAMERA_KEY_PASSWORD \
+            --v1-signing-enabled false \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            "$APK"
       - name: Verify APK signature
         shell: bash
         run: |
