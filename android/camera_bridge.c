@@ -221,16 +221,13 @@ static void session_ready_idle(void *context, ACameraCaptureSession *session) { 
 static void device_disconnected(void *context, ACameraDevice *device) { (void)context; (void)device; pthread_mutex_lock(&g_lock); close_camera_locked(); pthread_mutex_unlock(&g_lock); }
 static void device_error(void *context, ACameraDevice *device, int error) { (void)context; (void)device; LOGE("Camera device error %d", error); pthread_mutex_lock(&g_lock); close_camera_locked(); pthread_mutex_unlock(&g_lock); }
 
-static void device_opened(void *context, ACameraDevice *device) {
-    (void)context;
-    pthread_mutex_lock(&g_lock);
+static bool configure_device_locked(ACameraDevice *device) {
     g_device = device;
     if (AImageReader_new(PREVIEW_W, PREVIEW_H, AIMAGE_FORMAT_YUV_420_888, 3, &g_preview_reader) != AMEDIA_OK
         || AImageReader_new(1920, 1080, AIMAGE_FORMAT_JPEG, 2, &g_jpeg_reader) != AMEDIA_OK) {
         LOGE("Could not create camera image readers");
         close_camera_locked();
-        pthread_mutex_unlock(&g_lock);
-        return;
+        return false;
     }
     AImageReader_ImageListener preview_listener = { .context = NULL, .onImageAvailable = preview_image_available };
     AImageReader_ImageListener jpeg_listener = { .context = NULL, .onImageAvailable = jpeg_image_available };
@@ -251,13 +248,16 @@ static void device_opened(void *context, ACameraDevice *device) {
         || ACaptureRequest_addTarget(g_preview_request, g_preview_target) != ACAMERA_OK) {
         LOGE("Could not configure camera preview session");
         close_camera_locked();
-        pthread_mutex_unlock(&g_lock);
-        return;
+        return false;
     }
     ACameraCaptureSession_stateCallbacks callbacks = { .context = NULL, .onClosed = session_closed, .onReady = session_ready, .onActive = session_ready_idle };
     camera_status_t rc = ACameraDevice_createCaptureSession(g_device, g_outputs, &callbacks, &g_session);
-    if (rc != ACAMERA_OK) LOGE("createCaptureSession failed: %d", rc);
-    pthread_mutex_unlock(&g_lock);
+    if (rc != ACAMERA_OK) {
+        LOGE("createCaptureSession failed: %d", rc);
+        close_camera_locked();
+        return false;
+    }
+    return true;
 }
 
 void blood_camera_set_activity(ANativeActivity *activity) { g_activity = activity; }
@@ -285,13 +285,14 @@ int32_t blood_camera_open(void) {
             ACameraMetadata_free(metadata);
         }
     }
-    ACameraDevice_StateCallbacks callbacks = { .context = NULL, .onDisconnected = device_disconnected, .onError = device_error, .onOpened = device_opened };
+    ACameraDevice_StateCallbacks callbacks = { .context = NULL, .onDisconnected = device_disconnected, .onError = device_error };
     camera_status_t rc = ACameraManager_openCamera(g_manager, chosen, &callbacks, &g_device);
     ACameraManager_deleteCameraIdList(ids);
-    if (rc != ACAMERA_OK) { pthread_mutex_unlock(&g_lock); return -4; }
+    if (rc != ACAMERA_OK || g_device == NULL) { pthread_mutex_unlock(&g_lock); return -4; }
     g_open_requested = true;
+    bool configured = configure_device_locked(g_device);
     pthread_mutex_unlock(&g_lock);
-    return 0;
+    return configured ? 0 : -5;
 }
 
 int32_t blood_camera_capture(void) {
