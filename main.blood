@@ -8,6 +8,8 @@ extern service Camera {
     fn switch() -> i32 = "blood_camera_switch"
     fn close() = "blood_camera_close"
     fn preview(out: [u8]) -> u64 = "blood_camera_preview"
+    fn ready() -> i32 = "blood_camera_ready"
+    fn capture_status() -> i32 = "blood_camera_capture_status"
 }
 
 @derive(Copy, Eq, Show)
@@ -22,6 +24,7 @@ pub struct Model {
     pub camera_ready: bool = false
     pub front_camera: bool = false
     pub last_error: i32 = 0i32
+    pub capture_pending: bool = false
     pub preview: ui.ImageId = ui.ImageId.none()
     pub pending_action: u8 = 0u8
 }
@@ -41,10 +44,15 @@ impl ui.App<Msg> for Model {
             } else {
                 v.image("preview-frame", ui.Size { w: 320.0, h: 240.0 }, s.preview)
             }
-            v.text("preview-hint", if s.camera_ready { "Camera connected" } else { "Waiting for camera permission" }, muted)
+            v.text("preview-hint", if s.camera_ready { "Camera preview active" } else { "Waiting for camera permission or preview" }, muted)
             v.button("capture", "Take photo", .Capture)
             v.button("switch", if s.front_camera { "Use rear camera" } else { "Use front camera" }, .SwitchCamera)
-            v.text("count", "${s.captures} photos captured", muted)
+            v.text("count", "${s.captures} photos saved", muted)
+            if s.capture_pending {
+                v.text("capture-status", "Saving photo...", muted)
+            } else if s.captures > 0u64 {
+                v.text("capture-status", "Saved to Pictures/BloodCamera", muted)
+            }
             if s.last_error != 0i32 {
                 v.text("error", "Camera error (${s.last_error})", muted)
             }
@@ -63,7 +71,8 @@ impl ui.App<Msg> for Model {
 @export("blood_android_open")
 pub fn android_open(snapshot: [u8]) -> u64 needs { Camera } {
     let _ = snapshot
-    let model = Model { camera_ready: Camera.open() == 0i32 }
+    let _ = Camera.open()
+    let model = Model { camera_ready: false }
     let surface = ui.android.Surface.new<Msg>(256u64, .Dark)
     match std.hot.try_box_new<CameraSession>(CameraSession { model, surface }) {
         .Ok(handle) => handle
@@ -99,9 +108,17 @@ pub fn android_event(
         let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
         ui.android.route(mut session.surface.inner.window, mut session.model, ev)
         if session.model.pending_action == 1u8 {
-            let result = Camera.capture()
-            session.model.last_error = result
-            if result == 0i32 { session.model.captures += 1u64 }
+            if session.model.capture_pending {
+                session.model.last_error = -8i32
+            } else {
+                let result = Camera.capture()
+                if result == 0i32 {
+                    session.model.capture_pending = true
+                    session.model.last_error = 0i32
+                } else {
+                    session.model.last_error = result
+                }
+            }
             session.model.pending_action = 0u8
         } else if session.model.pending_action == 2u8 {
             let result = Camera.switch()
@@ -110,11 +127,23 @@ pub fn android_event(
             session.model.pending_action = 0u8
         }
         if kind == ui.engine.EV_TICK || kind == ui.engine.EV_RESIZE {
-            if !session.model.camera_ready { session.model.camera_ready = Camera.open() == 0i32 }
+            let _ = Camera.open()
+            session.model.camera_ready = Camera.ready() == 1i32
+            if session.model.capture_pending {
+                let capture_state = Camera.capture_status()
+                if capture_state == 2i32 {
+                    session.model.captures += 1u64
+                    session.model.capture_pending = false
+                    session.model.last_error = 0i32
+                } else if capture_state < 0i32 {
+                    session.model.capture_pending = false
+                    session.model.last_error = capture_state
+                }
+            }
             if session.model.camera_ready {
                 let pixels: Vec<u8> = Vec.filled<u8>(640u64 * 480u64 * 4u64, 0u8)
                 let written = Camera.preview(pixels.view_of())
-                if written > 0u64 {
+                if written == 640u64 * 480u64 * 4u64 {
                     let image = if session.model.preview.is_none() {
                         session.surface.inner.shell.upload_image(pixels.view_of(), 640u64, 480u64)
                     } else {

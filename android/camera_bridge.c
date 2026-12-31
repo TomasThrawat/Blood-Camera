@@ -2,6 +2,7 @@
 #include "camera_bridge.h"
 
 #include <android/log.h>
+#include <android/api-level.h>
 #include <camera/NdkCameraCaptureSession.h>
 #include <camera/NdkCameraDevice.h>
 #include <camera/NdkCameraManager.h>
@@ -16,6 +17,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #define TAG "BloodCamera"
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
@@ -42,6 +44,8 @@ static bool g_open_requested;
 static bool g_permission_requested;
 static bool g_front_camera;
 static uint64_t g_photo_number;
+static int32_t g_capture_state;
+static int64_t g_capture_started_ns;
 
 static JNIEnv *camera_env(bool *attached) {
     *attached = false;
@@ -123,7 +127,11 @@ static uint8_t clamp_byte(int value) {
 static void preview_image_available(void *context, AImageReader *reader) {
     (void)context;
     AImage *image = NULL;
-    if (AImageReader_acquireLatestImage(reader, &image) != AMEDIA_OK || image == NULL) return;
+    media_status_t image_status = AImageReader_acquireLatestImage(reader, &image);
+    if (image_status != AMEDIA_OK || image == NULL) {
+        LOGE("Preview image unavailable: %d", image_status);
+        return;
+    }
     uint8_t *y = NULL, *u = NULL, *v = NULL;
     int y_len = 0, u_len = 0, v_len = 0;
     int y_row = 0, u_row = 0, v_row = 0, y_px = 0, u_px = 0, v_px = 0;
@@ -160,33 +168,191 @@ static void preview_image_available(void *context, AImageReader *reader) {
     AImage_delete(image);
 }
 
+static bool media_store_save_jpeg(const uint8_t *data, int length, const char *filename) {
+    bool attached = false;
+    JNIEnv *env = camera_env(&attached);
+    bool success = false, inserted = false;
+    jobject resolver = NULL, values = NULL, external_uri = NULL, item_uri = NULL;
+    jobject stream = NULL, bytes = NULL, pending_values = NULL, one = NULL, zero = NULL;
+    jclass context_cls = NULL, values_cls = NULL, integer_cls = NULL, media_cls = NULL;
+    jclass resolver_cls = NULL, stream_cls = NULL;
+    if (env == NULL || g_activity == NULL || g_activity->clazz == NULL || length <= 0) goto cleanup;
+    context_cls = (*env)->FindClass(env, "android/content/Context");
+    values_cls = (*env)->FindClass(env, "android/content/ContentValues");
+    integer_cls = (*env)->FindClass(env, "java/lang/Integer");
+    media_cls = (*env)->FindClass(env, "android/provider/MediaStore$Images$Media");
+    if (context_cls == NULL || values_cls == NULL || integer_cls == NULL || media_cls == NULL) goto cleanup;
+
+    jmethodID get_resolver = (*env)->GetMethodID(env, context_cls, "getContentResolver", "()Landroid/content/ContentResolver;");
+    jmethodID values_init = (*env)->GetMethodID(env, values_cls, "<init>", "()V");
+    jmethodID put_string = (*env)->GetMethodID(env, values_cls, "put", "(Ljava/lang/String;Ljava/lang/String;)V");
+    jmethodID put_integer = (*env)->GetMethodID(env, values_cls, "put", "(Ljava/lang/String;Ljava/lang/Integer;)V");
+    jmethodID value_of = (*env)->GetStaticMethodID(env, integer_cls, "valueOf", "(I)Ljava/lang/Integer;");
+    jfieldID uri_field = (*env)->GetStaticFieldID(env, media_cls, "EXTERNAL_CONTENT_URI", "Landroid/net/Uri;");
+    if (get_resolver == NULL || values_init == NULL || put_string == NULL || put_integer == NULL || value_of == NULL || uri_field == NULL) goto cleanup;
+
+    resolver = (*env)->CallObjectMethod(env, g_activity->clazz, get_resolver);
+    values = (*env)->NewObject(env, values_cls, values_init);
+    external_uri = (*env)->GetStaticObjectField(env, media_cls, uri_field);
+    one = (*env)->CallStaticObjectMethod(env, integer_cls, value_of, 1);
+    if ((*env)->ExceptionCheck(env) || resolver == NULL || values == NULL || external_uri == NULL || one == NULL) goto cleanup;
+
+    jstring key = (*env)->NewStringUTF(env, "DISPLAY_NAME");
+    jstring val = (*env)->NewStringUTF(env, filename);
+    (*env)->CallVoidMethod(env, values, put_string, key, val);
+    (*env)->DeleteLocalRef(env, key); (*env)->DeleteLocalRef(env, val);
+    key = (*env)->NewStringUTF(env, "MIME_TYPE");
+    val = (*env)->NewStringUTF(env, "image/jpeg");
+    (*env)->CallVoidMethod(env, values, put_string, key, val);
+    (*env)->DeleteLocalRef(env, key); (*env)->DeleteLocalRef(env, val);
+    key = (*env)->NewStringUTF(env, "RELATIVE_PATH");
+    val = (*env)->NewStringUTF(env, "Pictures/BloodCamera");
+    (*env)->CallVoidMethod(env, values, put_string, key, val);
+    (*env)->DeleteLocalRef(env, key); (*env)->DeleteLocalRef(env, val);
+    key = (*env)->NewStringUTF(env, "IS_PENDING");
+    (*env)->CallVoidMethod(env, values, put_integer, key, one);
+    (*env)->DeleteLocalRef(env, key);
+    if ((*env)->ExceptionCheck(env)) goto cleanup;
+
+    resolver_cls = (*env)->GetObjectClass(env, resolver);
+    jmethodID insert = (*env)->GetMethodID(env, resolver_cls, "insert", "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;");
+    if (insert == NULL) goto cleanup;
+    item_uri = (*env)->CallObjectMethod(env, resolver, insert, external_uri, values);
+    if ((*env)->ExceptionCheck(env) || item_uri == NULL) goto cleanup;
+    inserted = true;
+
+    jmethodID open_stream = (*env)->GetMethodID(env, resolver_cls, "openOutputStream", "(Landroid/net/Uri;)Ljava/io/OutputStream;");
+    if (open_stream == NULL) goto cleanup;
+    stream = (*env)->CallObjectMethod(env, resolver, open_stream, item_uri);
+    if ((*env)->ExceptionCheck(env) || stream == NULL) goto cleanup;
+    if ((size_t)length > (size_t)INT32_MAX) goto cleanup;
+    bytes = (*env)->NewByteArray(env, (jsize)length);
+    if (bytes == NULL) goto cleanup;
+    (*env)->SetByteArrayRegion(env, (jbyteArray)bytes, 0, (jsize)length, (const jbyte *)data);
+    stream_cls = (*env)->GetObjectClass(env, stream);
+    jmethodID write_bytes = stream_cls == NULL ? NULL : (*env)->GetMethodID(env, stream_cls, "write", "([B)V");
+    jmethodID close_stream = stream_cls == NULL ? NULL : (*env)->GetMethodID(env, stream_cls, "close", "()V");
+    if (write_bytes == NULL || close_stream == NULL || (*env)->ExceptionCheck(env)) goto cleanup;
+    (*env)->CallVoidMethod(env, stream, write_bytes, bytes);
+    (*env)->CallVoidMethod(env, stream, close_stream);
+    if ((*env)->ExceptionCheck(env)) goto cleanup;
+
+    pending_values = (*env)->NewObject(env, values_cls, values_init);
+    zero = (*env)->CallStaticObjectMethod(env, integer_cls, value_of, 0);
+    if (pending_values == NULL || zero == NULL || (*env)->ExceptionCheck(env)) goto cleanup;
+    key = (*env)->NewStringUTF(env, "IS_PENDING");
+    (*env)->CallVoidMethod(env, pending_values, put_integer, key, zero);
+    (*env)->DeleteLocalRef(env, key);
+    jmethodID update = (*env)->GetMethodID(env, resolver_cls, "update", "(Landroid/net/Uri;Landroid/content/ContentValues;Ljava/lang/String;[Ljava/lang/String;)I");
+    if (update == NULL || (*env)->ExceptionCheck(env)) goto cleanup;
+    jint count = (*env)->CallIntMethod(env, resolver, update, item_uri, pending_values, NULL, NULL);
+    if ((*env)->ExceptionCheck(env) || count <= 0) goto cleanup;
+    success = true;
+
+cleanup:
+    if (env != NULL && (*env)->ExceptionCheck(env)) {
+        LOGE("MediaStore photo save failed");
+        (*env)->ExceptionClear(env);
+    }
+    if (!success && inserted && resolver != NULL && item_uri != NULL && resolver_cls != NULL) {
+        jmethodID delete_item = (*env)->GetMethodID(env, resolver_cls, "delete", "(Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)I");
+        if (delete_item != NULL) {
+            (*env)->CallIntMethod(env, resolver, delete_item, item_uri, NULL, NULL);
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        }
+    }
+    if (stream) (*env)->DeleteLocalRef(env, stream);
+    if (bytes) (*env)->DeleteLocalRef(env, bytes);
+    if (item_uri) (*env)->DeleteLocalRef(env, item_uri);
+    if (external_uri) (*env)->DeleteLocalRef(env, external_uri);
+    if (resolver) (*env)->DeleteLocalRef(env, resolver);
+    if (values) (*env)->DeleteLocalRef(env, values);
+    if (pending_values) (*env)->DeleteLocalRef(env, pending_values);
+    if (one) (*env)->DeleteLocalRef(env, one);
+    if (zero) (*env)->DeleteLocalRef(env, zero);
+    if (context_cls) (*env)->DeleteLocalRef(env, context_cls);
+    if (values_cls) (*env)->DeleteLocalRef(env, values_cls);
+    if (integer_cls) (*env)->DeleteLocalRef(env, integer_cls);
+    if (media_cls) (*env)->DeleteLocalRef(env, media_cls);
+    if (resolver_cls) (*env)->DeleteLocalRef(env, resolver_cls);
+    if (stream_cls) (*env)->DeleteLocalRef(env, stream_cls);
+    camera_detach(attached);
+    return success;
+}
+
+static bool legacy_save_jpeg(const uint8_t *data, int length, const char *filename) {
+    const char *base = g_activity && g_activity->externalDataPath ? g_activity->externalDataPath
+        : (g_activity ? g_activity->internalDataPath : NULL);
+    if (base == NULL || length <= 0) return false;
+    char pictures[1100], dir[1200], path[1400];
+    snprintf(pictures, sizeof(pictures), "%s/Pictures", base);
+    snprintf(dir, sizeof(dir), "%s/BloodCamera", pictures);
+    mkdir(pictures, 0700);
+    mkdir(dir, 0700);
+    snprintf(path, sizeof(path), "%s/%s", dir, filename);
+    FILE *file = fopen(path, "wb");
+    if (file == NULL) return false;
+    size_t written = fwrite(data, 1u, (size_t)length, file);
+    bool flushed = fflush(file) == 0 && fsync(fileno(file)) == 0;
+    bool closed = fclose(file) == 0;
+    if (written != (size_t)length || !flushed || !closed) {
+        unlink(path);
+        return false;
+    }
+    camera_scan_file(path);
+    return true;
+}
+
+static void capture_set_error(int32_t error) {
+    pthread_mutex_lock(&g_lock);
+    if (g_capture_state == 1) g_capture_state = error;
+    pthread_mutex_unlock(&g_lock);
+}
+
 static void jpeg_image_available(void *context, AImageReader *reader) {
     (void)context;
     AImage *image = NULL;
-    if (AImageReader_acquireNextImage(reader, &image) != AMEDIA_OK || image == NULL) return;
+    media_status_t image_status = AImageReader_acquireNextImage(reader, &image);
+    if (image_status != AMEDIA_OK || image == NULL) {
+        capture_set_error(-5);
+        LOGE("Could not acquire captured JPEG image: %d", image_status);
+        return;
+    }
+    pthread_mutex_lock(&g_lock);
+    bool pending = g_capture_state == 1;
+    pthread_mutex_unlock(&g_lock);
+    if (!pending) { AImage_delete(image); return; }
+
     uint8_t *data = NULL;
     int length = 0;
+    bool saved = false;
     if (AImage_getPlaneData(image, 0, &data, &length) == AMEDIA_OK && data != NULL && length > 0 && g_activity != NULL) {
-        const char *base = g_activity->externalDataPath != NULL ? g_activity->externalDataPath : g_activity->internalDataPath;
-        char dir[1024], path[1200];
-        snprintf(dir, sizeof(dir), "%s/Pictures/BloodCamera", base != NULL ? base : "/data/local/tmp");
-        mkdir(g_activity->externalDataPath != NULL ? g_activity->externalDataPath : g_activity->internalDataPath, 0700);
-        char pictures[1100];
-        snprintf(pictures, sizeof(pictures), "%s/Pictures", base != NULL ? base : "/data/local/tmp");
-        mkdir(pictures, 0700);
-        mkdir(dir, 0700);
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
-        snprintf(path, sizeof(path), "%s/IMG_%lld_%llu.jpg", dir, (long long)ts.tv_sec, (unsigned long long)++g_photo_number);
-        FILE *file = fopen(path, "wb");
-        if (file != NULL) {
-            size_t written = fwrite(data, 1u, (size_t)length, file);
-            fclose(file);
-            if (written == (size_t)length) camera_scan_file(path);
-            else LOGE("Failed to write complete JPEG");
-        } else LOGE("Could not create photo file");
+        char filename[96];
+        snprintf(filename, sizeof(filename), "IMG_%lld_%llu.jpg",
+            (long long)ts.tv_sec, (unsigned long long)++g_photo_number);
+        saved = android_get_device_api_level() >= 29
+            ? media_store_save_jpeg(data, length, filename)
+            : legacy_save_jpeg(data, length, filename);
     }
+    if (!saved) LOGE("Captured image could not be saved");
+    pthread_mutex_lock(&g_lock);
+    if (g_capture_state == 1) g_capture_state = saved ? 2 : -6;
+    pthread_mutex_unlock(&g_lock);
     AImage_delete(image);
+}
+
+static void capture_failed(void *context, ACameraCaptureSession *session, ACaptureRequest *request, ACameraCaptureFailure *failure) {
+    (void)context; (void)session; (void)request; (void)failure;
+    LOGE("Camera still capture failed");
+    capture_set_error(-7);
+}
+
+static void capture_sequence_aborted(void *context, ACameraCaptureSession *session, int sequence_id) {
+    (void)context; (void)session; (void)sequence_id;
+    LOGE("Camera still capture sequence aborted");
+    capture_set_error(-8);
 }
 
 static void close_camera_locked(void) {
@@ -262,6 +428,26 @@ static bool configure_device_locked(ACameraDevice *device) {
 
 void blood_camera_set_activity(ANativeActivity *activity) { g_activity = activity; }
 
+int32_t blood_camera_ready(void) {
+    pthread_mutex_lock(&g_lock);
+    bool ready = g_device != NULL && g_session != NULL && g_has_preview;
+    pthread_mutex_unlock(&g_lock);
+    return ready ? 1 : 0;
+}
+
+int32_t blood_camera_capture_status(void) {
+    pthread_mutex_lock(&g_lock);
+    if (g_capture_state == 1) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int64_t elapsed = ((int64_t)now.tv_sec * 1000000000LL + now.tv_nsec) - g_capture_started_ns;
+        if (elapsed > 20000000000LL) g_capture_state = -9;
+    }
+    int32_t status = g_capture_state;
+    pthread_mutex_unlock(&g_lock);
+    return status;
+}
+
 int32_t blood_camera_open(void) {
     if (g_device != NULL && g_session != NULL) return 0;
     if (!camera_has_permission()) return -1;
@@ -297,7 +483,11 @@ int32_t blood_camera_open(void) {
 
 int32_t blood_camera_capture(void) {
     pthread_mutex_lock(&g_lock);
-    if (g_session == NULL || g_device == NULL || g_jpeg_target == NULL) { pthread_mutex_unlock(&g_lock); return -1; }
+    if (g_session == NULL || g_device == NULL || g_jpeg_target == NULL || !g_has_preview) {
+        pthread_mutex_unlock(&g_lock);
+        return -1;
+    }
+    if (g_capture_state == 1) { pthread_mutex_unlock(&g_lock); return -4; }
     ACaptureRequest *request = NULL;
     if (ACameraDevice_createCaptureRequest(g_device, TEMPLATE_STILL_CAPTURE, &request) != ACAMERA_OK
         || ACaptureRequest_addTarget(request, g_jpeg_target) != ACAMERA_OK) {
@@ -307,9 +497,19 @@ int32_t blood_camera_capture(void) {
     }
     ACaptureRequest_setEntry_i32(request, ACAMERA_JPEG_ORIENTATION, 1, (int32_t[]){ 90 });
     ACaptureRequest *requests[] = { request };
+    ACameraCaptureSession_captureCallbacks callbacks = {
+        .context = NULL,
+        .onCaptureFailed = capture_failed,
+        .onCaptureSequenceAborted = capture_sequence_aborted
+    };
     int sequence = 0;
-    camera_status_t rc = ACameraCaptureSession_capture(g_session, NULL, 1, requests, &sequence);
+    g_capture_state = 1;
+    struct timespec started;
+    clock_gettime(CLOCK_MONOTONIC, &started);
+    g_capture_started_ns = (int64_t)started.tv_sec * 1000000000LL + started.tv_nsec;
+    camera_status_t rc = ACameraCaptureSession_capture(g_session, &callbacks, 1, requests, &sequence);
     ACaptureRequest_free(request);
+    if (rc != ACAMERA_OK) g_capture_state = -3;
     pthread_mutex_unlock(&g_lock);
     return rc == ACAMERA_OK ? 0 : -3;
 }
