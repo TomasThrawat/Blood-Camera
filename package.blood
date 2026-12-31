@@ -17,6 +17,8 @@ Package {
             "blood_camera_switch",
             "blood_camera_close",
             "blood_camera_preview",
+            "blood_camera_ready",
+            "blood_camera_capture_status",
         ]
         common: Link {
             c_sources: ["android/host/native_activity.c", "android/host/vulkan_android.c", "android/host/vulkan_text_android.c", "android/host/text_android.c", "android/host/text_atlas_android.c", "android/host/bootstrap_android.c", "android/camera_bridge.c", "android/ui_external_stubs.c"]
